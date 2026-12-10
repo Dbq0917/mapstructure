@@ -34,6 +34,25 @@
 //         Username string `mapstructure:"user"`
 //     }
 //
+// Required Fields
+//
+// Append ",required" to a field tag to report a missing key, nil value,
+// empty string, or empty collection as an error containing the mapped path.
+// Present zero values such as false and 0 are intentional values and satisfy
+// the requirement. Decoding continues through the remaining fields, and all
+// collected errors are returned together in an *Error.
+//
+// Normalizing Ingress Values
+//
+// DecoderConfig.StringSliceSeparator splits a delimited string into a
+// []string, and DecoderConfig.RejectNonIntegralNumbers rejects fractional
+// floats assigned to integer fields. NormalizeTimeHookFunc accepts common
+// time strings, numeric instants, and seconds/nanos maps. NormalizeDecode
+// and NormalizeJSON provide an opt-in profile combining these conversions
+// with WeaklyTypedInput so JSON, generic key-value maps, and loose batch
+// inputs can decode to the same structure. The default Decode behavior is
+// unchanged.
+//
 // Embedded Structs and Squashing
 //
 // Embedded structs are treated as if they're another field with that name.
@@ -162,6 +181,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -245,6 +265,19 @@ type DecoderConfig struct {
 	//
 	WeaklyTypedInput bool
 
+	// StringSliceSeparator, when non-empty, splits a string source into a
+	// []string destination using strings.Split. This is an opt-in normalization
+	// for gateway values that encode multiple labels as one delimited string.
+	// An empty source string decodes to an empty non-nil slice. The default
+	// zero value preserves the historical weak conversion that lifts a whole
+	// string into a single slice element.
+	StringSliceSeparator string
+
+	// RejectNonIntegralNumbers makes float values decoded into integer targets
+	// fail when they contain a fractional part. The default preserves the
+	// historical truncating conversion used by existing callers.
+	RejectNonIntegralNumbers bool
+
 	// Squash will squash embedded structs.  A squash tag may also be
 	// added to an individual struct field using a tag.  For example:
 	//
@@ -283,6 +316,7 @@ type DecoderConfig struct {
 // up the most basic Decoder.
 type Decoder struct {
 	config *DecoderConfig
+	hook   DecodeHookFunc
 }
 
 // Metadata contains information about decoding a structure that
@@ -404,8 +438,14 @@ func NewDecoder(config *DecoderConfig) (*Decoder, error) {
 		config.MatchName = strings.EqualFold
 	}
 
+	var hook DecodeHookFunc
+	if config.DecodeHook != nil {
+		hook = typedDecodeHook(config.DecodeHook)
+	}
+
 	result := &Decoder{
 		config: config,
+		hook:   hook,
 	}
 
 	return result, nil
@@ -456,7 +496,7 @@ func (d *Decoder) decode(name string, input interface{}, outVal reflect.Value) e
 	if d.config.DecodeHook != nil {
 		// We have a DecodeHook, so let's pre-process the input.
 		var err error
-		input, err = DecodeHookExec(d.config.DecodeHook, inputVal, outVal)
+		input, err = d.execDecodeHook(inputVal, outVal)
 		if err != nil {
 			return fmt.Errorf("error decoding '%s': %w", name, err)
 		}
@@ -625,7 +665,13 @@ func (d *Decoder) decodeInt(name string, data interface{}, val reflect.Value) er
 	case dataKind == reflect.Uint:
 		val.SetInt(int64(dataVal.Uint()))
 	case dataKind == reflect.Float32:
-		val.SetInt(int64(dataVal.Float()))
+		floatValue := dataVal.Float()
+		if d.config.RejectNonIntegralNumbers && math.Trunc(floatValue) != floatValue {
+			return fmt.Errorf(
+				"'%s' expected an integer, got unconvertible type '%s', value: '%v'",
+				name, dataVal.Type(), data)
+		}
+		val.SetInt(int64(floatValue))
 	case dataKind == reflect.Bool && d.config.WeaklyTypedInput:
 		if dataVal.Bool() {
 			val.SetInt(1)
@@ -678,6 +724,11 @@ func (d *Decoder) decodeUint(name string, data interface{}, val reflect.Value) e
 		val.SetUint(dataVal.Uint())
 	case dataKind == reflect.Float32:
 		f := dataVal.Float()
+		if d.config.RejectNonIntegralNumbers && math.Trunc(f) != f {
+			return fmt.Errorf(
+				"'%s' expected an integer, got unconvertible type '%s', value: '%v'",
+				name, dataVal.Type(), data)
+		}
 		if f < 0 && !d.config.WeaklyTypedInput {
 			return fmt.Errorf("cannot parse '%s', %f overflows uint",
 				name, f)
@@ -1082,6 +1133,22 @@ func (d *Decoder) decodeSlice(name string, data interface{}, val reflect.Value) 
 	valElemType := valType.Elem()
 	sliceType := reflect.SliceOf(valElemType)
 
+	if dataValKind == reflect.String &&
+		d.config.StringSliceSeparator != "" &&
+		valElemType.Kind() == reflect.String {
+		parts := make([]string, 0)
+		if dataVal.String() != "" {
+			parts = strings.Split(dataVal.String(), d.config.StringSliceSeparator)
+		}
+
+		resultSlice := reflect.MakeSlice(valType, len(parts), len(parts))
+		for i, part := range parts {
+			resultSlice.Index(i).SetString(part)
+		}
+		val.Set(resultSlice)
+		return nil
+	}
+
 	// If we have a non array/slice type then we first attempt to convert.
 	if dataValKind != reflect.Array && dataValKind != reflect.Slice {
 		if d.config.WeaklyTypedInput {
@@ -1272,95 +1339,121 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			name, dataValType.Key().Kind())
 	}
 
-	dataValKeys := make(map[reflect.Value]struct{})
-	dataValKeysUnused := make(map[interface{}]struct{})
-	for _, dataValKey := range dataVal.MapKeys() {
-		dataValKeys[dataValKey] = struct{}{}
-		dataValKeysUnused[dataValKey.Interface()] = struct{}{}
-	}
-
-	targetValKeysUnused := make(map[interface{}]struct{})
-	errors := make([]string, 0)
+	trackUnusedKeys := d.config.ErrorUnused || d.config.Metadata != nil
+	var errors []string
+	cachedPlan := simpleStructPlan(val.Type(), d.config.TagName, d.config.Squash)
 
 	// This slice will keep track of all the structs we'll be decoding.
 	// There can be more than one struct if there are embedded structs
 	// that are squashed.
-	structs := make([]reflect.Value, 1, 5)
-	structs[0] = val
 
 	// Compile the list of all the fields that we're going to be decoding
 	// from all the structs.
 	type field struct {
-		field reflect.StructField
-		val   reflect.Value
+		field    reflect.StructField
+		val      reflect.Value
+		name     string
+		required bool
 	}
 
 	// remainField is set to a valid field set with the "remain" tag if
 	// we are keeping track of remaining values.
 	var remainField *field
 
-	fields := []field{}
-	for len(structs) > 0 {
-		structVal := structs[0]
-		structs = structs[1:]
-
-		structType := structVal.Type()
-
-		for i := 0; i < structType.NumField(); i++ {
-			fieldType := structType.Field(i)
-			fieldVal := structVal.Field(i)
-			if fieldVal.Kind() == reflect.Ptr && fieldVal.Elem().Kind() == reflect.Struct {
-				// Handle embedded struct pointers as embedded structs.
-				fieldVal = fieldVal.Elem()
+	fields := make([]field, 0)
+	if cachedPlan != nil {
+		fields = make([]field, 0, len(cachedPlan.fields))
+		for _, plannedField := range cachedPlan.fields {
+			compiledField := field{
+				field:    plannedField.field,
+				val:      val.Field(plannedField.index),
+				name:     plannedField.name,
+				required: plannedField.required,
 			}
+			fields = append(fields, compiledField)
+			if plannedField.remain {
+				remainField = &compiledField
+			}
+		}
+	} else {
+		structs := make([]reflect.Value, 1, 5)
+		structs[0] = val
+		for len(structs) > 0 {
+			structVal := structs[0]
+			structs = structs[1:]
 
-			// If "squash" is specified in the tag, we squash the field down.
-			squash := d.config.Squash && fieldVal.Kind() == reflect.Struct && fieldType.Anonymous
-			remain := false
+			structType := structVal.Type()
 
-			// We always parse the tags cause we're looking for other tags too
-			tagParts := strings.Split(fieldType.Tag.Get(d.config.TagName), ",")
-			for _, tag := range tagParts[1:] {
-				if tag == "squash" {
+			for i := 0; i < structType.NumField(); i++ {
+				fieldType := structType.Field(i)
+				fieldVal := structVal.Field(i)
+				if fieldVal.Kind() == reflect.Ptr && fieldVal.Elem().Kind() == reflect.Struct {
+					// Handle embedded struct pointers as embedded structs.
+					fieldVal = fieldVal.Elem()
+				}
+
+				// If "squash" is specified in the tag, we squash the field down.
+				squash := d.config.Squash && fieldVal.Kind() == reflect.Struct && fieldType.Anonymous
+				remain := false
+				required := false
+				tagInfo := cachedStructTagInfo(structType, i, fieldType, d.config.TagName)
+				mappedName := tagInfo.name
+				if tagInfo.squash {
 					squash = true
-					break
+				}
+				remain = tagInfo.remain
+				required = tagInfo.required
+
+				if squash {
+					if fieldVal.Kind() != reflect.Struct {
+						errors = appendErrors(errors,
+							fmt.Errorf("%s: unsupported type for squash: %s", fieldType.Name, fieldVal.Kind()))
+					} else {
+						structs = append(structs, fieldVal)
+					}
+					continue
 				}
 
-				if tag == "remain" {
-					remain = true
-					break
-				}
-			}
-
-			if squash {
-				if fieldVal.Kind() != reflect.Struct {
-					errors = appendErrors(errors,
-						fmt.Errorf("%s: unsupported type for squash: %s", fieldType.Name, fieldVal.Kind()))
+				// Build our field
+				if remain {
+					remainField = &field{field: fieldType, val: fieldVal, name: mappedName, required: required}
 				} else {
-					structs = append(structs, fieldVal)
+					// Normal struct field, store it away
+					fields = append(fields, field{
+						field:    fieldType,
+						val:      fieldVal,
+						name:     mappedName,
+						required: required,
+					})
 				}
-				continue
-			}
-
-			// Build our field
-			if remain {
-				remainField = &field{fieldType, fieldVal}
-			} else {
-				// Normal struct field, store it away
-				fields = append(fields, field{fieldType, fieldVal})
 			}
 		}
 	}
 
+	if remainField != nil {
+		trackUnusedKeys = true
+	}
+
+	var dataValKeysUnused map[interface{}]struct{}
+	if trackUnusedKeys {
+		dataValKeysUnused = make(map[interface{}]struct{})
+		for _, dataValKey := range dataVal.MapKeys() {
+			dataValKeysUnused[dataValKey.Interface()] = struct{}{}
+		}
+	}
+
+	var targetValKeysUnused map[interface{}]struct{}
+	if d.config.ErrorUnset || d.config.Metadata != nil {
+		targetValKeysUnused = make(map[interface{}]struct{})
+	}
+
 	// for fieldType, field := range fields {
 	for _, f := range fields {
-		field, fieldValue := f.field, f.val
-		fieldName := field.Name
-
-		tagValue := field.Tag.Get(d.config.TagName)
-		tagValue = strings.SplitN(tagValue, ",", 2)[0]
-		if tagValue != "" {
-			fieldName = tagValue
+		fieldValue := f.val
+		fieldName := f.name
+		fieldPath := fieldName
+		if name != "" {
+			fieldPath = name + "." + fieldName
 		}
 
 		rawMapKey := reflect.ValueOf(fieldName)
@@ -1368,7 +1461,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		if !rawMapVal.IsValid() {
 			// Do a slower search by iterating over each key and
 			// doing case-insensitive search.
-			for dataValKey := range dataValKeys {
+			for _, dataValKey := range dataVal.MapKeys() {
 				mK, ok := dataValKey.Interface().(string)
 				if !ok {
 					// Not a string key
@@ -1385,7 +1478,12 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			if !rawMapVal.IsValid() {
 				// There was no matching key in the map for the value in
 				// the struct. Remember it for potential errors and metadata.
-				targetValKeysUnused[fieldName] = struct{}{}
+				if targetValKeysUnused != nil {
+					targetValKeysUnused[fieldName] = struct{}{}
+				}
+				if f.required {
+					errors = appendErrors(errors, fmt.Errorf("'%s' is required", fieldPath))
+				}
 				continue
 			}
 		}
@@ -1408,6 +1506,10 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		// don't dot-join the fields.
 		if name != "" {
 			fieldName = name + "." + fieldName
+		}
+
+		if f.required && isRequiredInputEmpty(rawMapVal) {
+			errors = appendErrors(errors, fmt.Errorf("'%s' is required", fieldName))
 		}
 
 		if err := d.decode(fieldName, rawMapVal.Interface(), fieldValue); err != nil {
@@ -1499,6 +1601,32 @@ func isEmptyValue(v reflect.Value) bool {
 		return v.IsNil()
 	}
 	return false
+}
+
+// isRequiredInputEmpty reports whether a source value supplied for a field
+// tagged with "required" has no usable content. Present scalar values such as
+// false and 0 are intentional values and satisfy the requirement.
+func isRequiredInputEmpty(value reflect.Value) bool {
+	if !value.IsValid() {
+		return true
+	}
+
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Ptr {
+		if value.IsNil() {
+			return true
+		}
+		value = value.Elem()
+		if !value.IsValid() {
+			return true
+		}
+	}
+
+	switch value.Kind() {
+	case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
+		return value.Len() == 0
+	default:
+		return false
+	}
 }
 
 func getKind(val reflect.Value) reflect.Kind {

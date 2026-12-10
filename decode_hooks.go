@@ -54,6 +54,19 @@ func DecodeHookExec(
 	}
 }
 
+func (d *Decoder) execDecodeHook(from reflect.Value, to reflect.Value) (interface{}, error) {
+	switch hook := d.hook.(type) {
+	case DecodeHookFuncType:
+		return hook(from.Type(), to.Type(), from.Interface())
+	case DecodeHookFuncKind:
+		return hook(from.Kind(), to.Kind(), from.Interface())
+	case DecodeHookFuncValue:
+		return hook(from, to)
+	default:
+		return DecodeHookExec(d.config.DecodeHook, from, to)
+	}
+}
+
 // ComposeDecodeHookFunc creates a single DecodeHookFunc that
 // automatically composes multiple DecodeHookFuncs.
 //

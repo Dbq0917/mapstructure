@@ -40,11 +40,10 @@ func (e *Error) WrappedErrors() []error {
 	return result
 }
 
-func appendErrors(errors []string, err error) []string {
-	switch e := err.(type) {
-	case *Error:
-		return append(errors, e.Errors...)
-	default:
-		return append(errors, e.Error())
+func appendErrors(collected []string, err error) []string {
+	var aggregate *Error
+	if errors.As(err, &aggregate) {
+		return append(collected, aggregate.Errors...)
 	}
+	return append(collected, err.Error())
 }

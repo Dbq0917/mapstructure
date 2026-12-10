@@ -34,6 +34,24 @@
 //         Username string `mapstructure:"user"`
 //     }
 //
+// Required Fields and Aggregated Errors
+//
+// Add the "required" option to a field tag to report a missing or blank
+// value instead of silently leaving the destination at its zero value:
+//
+//     type Row struct {
+//         Code string `mapstructure:"code,required"`
+//     }
+//
+// For a slice of rows, each error includes the zero-based row index and the
+// mapped field path, such as `rows[2].code`. Decoding continues after each
+// field and row failure, so one Decode call returns every collected error in
+// an *Error. Error.Error sorts the displayed lines for stable output;
+// Error.Errors keeps the order in which the errors were collected. A present
+// false or numeric zero is a value and satisfies required; a missing key,
+// nil value, empty string, or empty collection is reported as required. Fields
+// without the required tag retain the previous optional behavior.
+//
 // Embedded Structs and Squashing
 //
 // Embedded structs are treated as if they're another field with that name.
@@ -1291,8 +1309,9 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 	// Compile the list of all the fields that we're going to be decoding
 	// from all the structs.
 	type field struct {
-		field reflect.StructField
-		val   reflect.Value
+		field    reflect.StructField
+		val      reflect.Value
+		required bool
 	}
 
 	// remainField is set to a valid field set with the "remain" tag if
@@ -1317,18 +1336,18 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			// If "squash" is specified in the tag, we squash the field down.
 			squash := d.config.Squash && fieldVal.Kind() == reflect.Struct && fieldType.Anonymous
 			remain := false
+			required := false
 
 			// We always parse the tags cause we're looking for other tags too
 			tagParts := strings.Split(fieldType.Tag.Get(d.config.TagName), ",")
 			for _, tag := range tagParts[1:] {
-				if tag == "squash" {
+				switch strings.TrimSpace(tag) {
+				case "squash":
 					squash = true
-					break
-				}
-
-				if tag == "remain" {
+				case "remain":
 					remain = true
-					break
+				case "required":
+					required = true
 				}
 			}
 
@@ -1344,10 +1363,14 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 			// Build our field
 			if remain {
-				remainField = &field{fieldType, fieldVal}
+				remainField = &field{field: fieldType, val: fieldVal}
 			} else {
 				// Normal struct field, store it away
-				fields = append(fields, field{fieldType, fieldVal})
+				fields = append(fields, field{
+					field:    fieldType,
+					val:      fieldVal,
+					required: required,
+				})
 			}
 		}
 	}
@@ -1361,6 +1384,10 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		tagValue = strings.SplitN(tagValue, ",", 2)[0]
 		if tagValue != "" {
 			fieldName = tagValue
+		}
+		fieldPath := fieldName
+		if name != "" {
+			fieldPath = name + "." + fieldName
 		}
 
 		rawMapKey := reflect.ValueOf(fieldName)
@@ -1386,6 +1413,9 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 				// There was no matching key in the map for the value in
 				// the struct. Remember it for potential errors and metadata.
 				targetValKeysUnused[fieldName] = struct{}{}
+				if f.required {
+					errors = appendErrors(errors, fmt.Errorf("'%s' is required", fieldPath))
+				}
 				continue
 			}
 		}
@@ -1408,6 +1438,10 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		// don't dot-join the fields.
 		if name != "" {
 			fieldName = name + "." + fieldName
+		}
+
+		if f.required && isRequiredInputEmpty(rawMapVal) {
+			errors = appendErrors(errors, fmt.Errorf("'%s' is required", fieldName))
 		}
 
 		if err := d.decode(fieldName, rawMapVal.Interface(), fieldValue); err != nil {
@@ -1499,6 +1533,32 @@ func isEmptyValue(v reflect.Value) bool {
 		return v.IsNil()
 	}
 	return false
+}
+
+// isRequiredInputEmpty reports whether a source value supplied for a field
+// tagged with "required" is blank. Present scalar values such as false and 0
+// are intentional values and are not treated as missing.
+func isRequiredInputEmpty(value reflect.Value) bool {
+	if !value.IsValid() {
+		return true
+	}
+
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Ptr {
+		if value.IsNil() {
+			return true
+		}
+		value = value.Elem()
+		if !value.IsValid() {
+			return true
+		}
+	}
+
+	switch value.Kind() {
+	case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
+		return value.Len() == 0
+	default:
+		return false
+	}
 }
 
 func getKind(val reflect.Value) reflect.Kind {
